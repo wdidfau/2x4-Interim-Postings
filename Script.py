@@ -16,7 +16,7 @@ def remove_extra_spaces(text):
 
 def load_preference_data(path):
     """
-    Loads the MO preference data from 'path' (Excel) and 
+    Loads the MO preference data from 'path' (Excel) and
     filters only MOs with Completed NS == 'No'.
     Returns the filtered DataFrame.
     """
@@ -39,6 +39,39 @@ def load_posting_category_data(path):
     return df_cat
 
 
+def load_hod_preallocation_data(path):
+    """
+    Loads the HOD pre-allocation data from 'path' (Excel).
+    The Excel file should contain 'MCR No' and 'Posting' columns.
+    Returns a dictionary mapping MCR No to Posting.
+    """
+    if not path or not os.path.exists(path):
+        return {}  # Return an empty dict if no file is provided or found
+
+    df_hod = pd.read_excel(path)
+
+    # Basic validation
+    if "MCR No" not in df_hod.columns or "Posting" not in df_hod.columns:
+        raise ValueError("HOD pre-allocation file must contain 'MCR No' and 'Posting' columns.")
+
+    # Remove rows where MCR No or Posting is missing
+    df_hod.dropna(subset=["MCR No", "Posting"], inplace=True)
+
+    # Clean up data
+    df_hod["MCR No"] = df_hod["MCR No"].apply(
+        lambda x: remove_extra_spaces(str(x)) if pd.notnull(x) else x
+    )
+    df_hod["Posting"] = df_hod["Posting"].apply(
+        lambda x: remove_extra_spaces(str(x)) if pd.notnull(x) else x
+    )
+
+    # Create the dictionary {MCR No: Posting}
+    # If there are duplicate MCRs, the last one in the file will be kept.
+    preallocation_dict = pd.Series(df_hod.Posting.values, index=df_hod["MCR No"]).to_dict()
+
+    return preallocation_dict
+
+
 def make_score(rank, top_score=5, decrement=1):
     """
   Scoring logic: #1 choice = 5 points, #2 = 4, and so forth. Else, 0 points
@@ -48,10 +81,12 @@ def make_score(rank, top_score=5, decrement=1):
     else:
         return 0
 
-def build_score_dicts_posting_level(df):
+def build_score_dicts_posting_level(df, hod_preallocation_data=None):
     """
-    Build mandatory_score and elective_score dictionaries at the 
+    Build mandatory_score and elective_score dictionaries at the
     specific POSTING level, based on each MO's top 5 preferences.
+
+    Also incorporates HOD pre-allocations, giving them a fixed score of 5.
     """
     # Column sets for top 5
     mand_cols = [
@@ -59,14 +94,14 @@ def build_score_dicts_posting_level(df):
         "Mandatory Posting for NS Choice #2 (2x4mths)",
         "Mandatory Posting for NS Choice #3 (2x4mths)",
         "Mandatory Posting for NS Choice #4 (2x4mths)",
-        "Mandatory Posting for NS Choice #5 (2x4mths)"
+        "Mandatory Posting for NS Choice #5 (2x4mths)",
     ]
     elect_cols = [
         "Elective Posting Choice #1 (2x4mths)",
         "Elective Posting Choice #2 (2x4mths)",
         "Elective Posting Choice #3 (2x4mths)",
         "Elective Posting Choice #4 (2x4mths)",
-        "Elective Posting Choice #5 (2x4mths)"
+        "Elective Posting Choice #5 (2x4mths)",
     ]
 
     # Collect all possible postings
@@ -106,11 +141,36 @@ def build_score_dicts_posting_level(df):
             val = mo_elect_map.get(ep, 0)
             elective_score[(mo_idx, ep)] = val
 
+    # Apply HOD pre-allocations, overriding previous scores
+    if hod_preallocation_data:
+        # Create a reverse map from MCR No to mo_idx for quick lookup
+        mcr_to_mo_idx = pd.Series(df.index, index=df["MCR No"]).to_dict()
+
+        for mcr_no, posting in hod_preallocation_data.items():
+            mo_idx = mcr_to_mo_idx.get(mcr_no)
+
+            if mo_idx is not None:
+                # Check if the posting is in mandatory or elective lists and assign score
+                if posting in all_mand:
+                    mandatory_score[(mo_idx, posting)] = 5
+                    print(
+                        f"[INFO] Pre-allocated score of 5 assigned to MO {mcr_no} for mandatory posting: {posting}"
+                    )
+                elif posting in all_elect:
+                    elective_score[(mo_idx, posting)] = 5
+                    print(
+                        f"[INFO] Pre-allocated score of 5 assigned to MO {mcr_no} for elective posting: {posting}"
+                    )
+                else:
+                    print(
+                        f"[WARNING] Pre-allocated posting '{posting}' for MCR No '{mcr_no}' not found in any posting list."
+                    )
+
     return all_mand, all_elect, mandatory_score, elective_score
 
 def build_score_dicts_category_level(df, df_cat):
     """
-    Build mandatory_score and elective_score dictionaries at the 
+    Build mandatory_score and elective_score dictionaries at the
     CATEGORY level, based on each MO's top 5 category preferences.
 
     Category scores are 0.5 less than posting scores
@@ -139,7 +199,7 @@ def build_score_dicts_category_level(df, df_cat):
     ]
 
     # For each MO, we find up to 5 categories for Mandatory, 5 for Elective
-    
+
     def category_score(rank):
         if 1 <= rank <= 5:
             return 5.5 - rank  # Correctly maps rank 1 → 4.5, rank 2 → 3.5, ..., rank 5 → 0.5
@@ -211,15 +271,16 @@ def build_score_dicts_category_level(df, df_cat):
 # ILP SOLVER (COMMON LOGIC)
 ############################################
 
-def solve_allocation_ilp(df, 
-                         mandatory_items, 
+def solve_allocation_ilp(df,
+                         mandatory_items,
                          elective_items,
-                         mandatory_score, 
+                         mandatory_score,
                          elective_score,
                          min_score=5,
-                         level="Posting"):
+                         level="Posting",
+                         hod_preallocation_data=None):
     """
-    ILP Solver with **1% Optimality Gap** to return an allocation 
+    ILP Solver with **1% Optimality Gap** to return an allocation
     once the best integer solution is within 1% of the best possible solution.
 
     Parameters:
@@ -237,7 +298,7 @@ def solve_allocation_ilp(df,
 
     mos = df.index.tolist()
     blocks = [1, 2]
-    
+
     print(f"\n[INFO] Running ILP Model for {level}-Level Allocation")
     print(f" - MOs to allocate: {len(mos)}")
     print(f" - Mandatory {level}s: {len(mandatory_items)}")
@@ -296,13 +357,40 @@ def solve_allocation_ilp(df,
 
     print(" - Block balancing constraints added.")
 
-    # 4) Minimum score enforcement
+    # 4) HOD pre-allocation constraints
+    if hod_preallocation_data and level == "Posting":
+        mcr_to_mo_idx = pd.Series(df.index, index=df["MCR No"]).to_dict()
+
+        for mcr_no, posting in hod_preallocation_data.items():
+            mo_idx = mcr_to_mo_idx.get(mcr_no)
+
+            if mo_idx is not None:
+                # This MO must be assigned to this posting.
+                # The posting can be either Mandatory or Elective.
+
+                mand_vars = [X[(mo_idx, posting, b)] for b in blocks if (mo_idx, posting, b) in X]
+                elect_vars = [Y[(mo_idx, posting, b)] for b in blocks if (mo_idx, posting, b) in Y]
+
+                if mand_vars or elect_vars:
+                    # Sum of assignments for this MO to this posting (across both blocks and types) must be 1
+                    model += (
+                        pulp.lpSum(mand_vars) + pulp.lpSum(elect_vars) == 1
+                    ), f"HOD_Preallocation_{mo_idx}_{posting.replace(' ', '_')}"
+
+                    print(f"[INFO] Added HOD pre-allocation constraint for MO {mcr_no} to posting {posting}.")
+                else:
+                    # This case should ideally not be hit if the scoring logic already warned about it
+                    print(f"[WARNING] HOD pre-allocated posting '{posting}' for MCR '{mcr_no}' not in any item list for ILP constraints.")
+
+        print(" - HOD pre-allocation constraints added.")
+
+    # 5) Minimum score enforcement
     ScoreMO = {}
     for mo in mos:
         ScoreMO[mo] = pulp.LpVariable(f"Score_{mo}", lowBound=0, cat=pulp.LpContinuous)
 
         model += (
-            ScoreMO[mo] == 
+            ScoreMO[mo] ==
             pulp.lpSum([mandatory_score[(mo, m)] * X[(mo, m, b)]
                         for m in mandatory_items for b in blocks]) +
             pulp.lpSum([elective_score[(mo, e)] * Y[(mo, e, b)]
@@ -423,24 +511,29 @@ def build_result_df(df, allocation, level="Posting"):
 def main(
         preference_file=None,
         category_file=None,
-        output_dir=None
+        output_dir=None,
+        hod_preallocation_file=None
 ):
-    # 1) Load preference data
+    # 1) Load all data
     df_prefs = load_preference_data(preference_file)
 
     if df_prefs.empty:
         print("No MOs found with Completed NS == 'No'. Nothing to allocate.")
         return
-    
+
     df_prefs = df_prefs.applymap(
         lambda x: remove_extra_spaces(x) if isinstance(x, str) else x
     )
+
+    hod_data = load_hod_preallocation_data(hod_preallocation_file)
+    if hod_data:
+        print(f"[INFO] Loaded {len(hod_data)} HOD pre-allocations.")
 
     # 2) FIRST PASS: Try allocation at actual posting level
     print("===== FIRST PASS: Attempting Detailed Posting Allocation =====")
 
     # Build the score dicts for postings
-    mand_posts, elect_posts, mand_score, elect_score = build_score_dicts_posting_level(df_prefs)
+    mand_posts, elect_posts, mand_score, elect_score = build_score_dicts_posting_level(df_prefs, hod_data)
 
     allocation_posting = solve_allocation_ilp(
         df=df_prefs,
@@ -448,7 +541,9 @@ def main(
         elective_items=elect_posts,
         mandatory_score=mand_score,
         elective_score=elect_score,
-        min_score=5
+        min_score=5,
+        level="Posting",
+        hod_preallocation_data=hod_data
     )
 
     if allocation_posting is not None:
